@@ -901,7 +901,7 @@ class Wide:
         self.tabs = {}  # (bucket, layer) -> KDA table: every pointer in it is fixed once built
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
         # long enough for a capture variant's first compile on one rank while the
-        # others already wait (every other variant is compiled by warmup())
+        # others already wait (warmup() compiles the rest of what a step builds)
         ticks = guard.deadline_ticks(
             float(os.environ.get("SGLANG_AMD_MONO_K31_WIDE_DEADLINE_S", "900"))
         )
@@ -971,6 +971,33 @@ class Wide:
             t1=pk.t1,
             restart=pk.write,
         )
+
+    def _step_builds(self, captures, capture_stream):
+        """The build each covered layer takes in a step, from the layers alone: KDA layer i ->
+        (variant, gram_cached), DSA post layer i -> gram_cached. backbone() launches these and
+        warmup() compiles them, so the two meet the same build keys."""
+        # OPT_GRAM_CACHE: the leading bank snapshots whose Gram entries a seam of the step has stored, in the
+        # KDA layer launches' scratch and in the DSA post launches' (a snapshot is written once a step)
+        gc_on, gc_kda, gc_dsa = _gram_cache(), 0, 0
+        kda, dsa = {}, {}
+        for i in range(self.bb.start_layer, self.bb.end_layer):
+            if i in self.dsa_layers:
+                nvb = self.dsa_layers[i].nvb
+                dsa[i] = min(gc_dsa, nvb) if gc_on else None
+                gc_dsa = max(gc_dsa, nvb)
+            elif i in self.layers and i not in self.entry:
+                v = self._variant(
+                    self.layers[i], captures=captures, capture_stream=capture_stream
+                )
+                gram = None
+                if gc_on:
+                    assert not v["write_a"] or gc_kda <= v["nvb_a"], (i, gc_kda)
+                    nc_a = min(gc_kda, v["nvb_a"])
+                    gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
+                    gram = (nc_a, min(gc_kda, v["nvb_m"]))
+                    gc_kda = max(gc_kda, v["nvb_m"])
+                kda[i] = (v, gram)
+        return kda, dsa
 
     def _ensure(self, *, b, L):
         """Peer buffer and activation buffers of bucket b (collective on first use:
@@ -1305,8 +1332,8 @@ class Wide:
         )[0]
 
     def warmup(self, buckets=None):
-        """Compile every non-capture variant of every bucket by launching it once on
-        the real weights and dummy activations, with no KDA state (every slot -1).
+        """Compile every build a step of each bucket launches (``_step_builds``) by launching it
+        once on the real weights and dummy activations, with no KDA state (every slot -1).
         Every rank runs the same launches in the same order, before any step."""
         import time
 
@@ -1345,6 +1372,12 @@ class Wide:
                 else torch.zeros(1, k1.NH, k1.HD, k1.HD, dtype=sdt, device=dev)
             ),
         )
+        # DSpark sets the captured layers after the target loads, so their capture variants
+        # usually compile on a step's first use of a bucket
+        captures = set(self.bb.dspark_layers_to_capture or ())
+        kda_b, dsa_b = self._step_builds(
+            captures, _capture_stream(self.bb) if captures else "attn_res"
+        )
         n = 0
         for b in buckets or self.buckets:
             bufs = self._ensure(b=b, L=L)
@@ -1355,10 +1388,11 @@ class Wide:
             # one launch per distinct build; the weight formats are per layer, so the
             # ranks agree on the warmed set before any collective launch
             seen, need = set(), set()
-            for pk in self.layers.values():
-                v = self._variant(pk, captures=set(), capture_stream="attn_res")
+            for i, (v, gram) in kda_b.items():
+                pk = self.layers[i]
                 key = (
                     tuple(sorted(v.items())),
+                    gram,
                     pk.ip_fmt,
                     pk.ip_split,
                     pk.o_fmt,
@@ -1367,11 +1401,11 @@ class Wide:
                 )
                 if key not in seen:
                     seen.add(key)
-                    need.add(pk.i)
+                    need.add(i)
             warm_kda = _gather_rank_sets(self.group, need)
             for idx in warm_kda:
                 pk = self.layers[idx]
-                v = self._variant(pk, captures=set(), capture_stream="attn_res")
+                v, gram = kda_b[idx]
                 tab = pa.kda_table(
                     dev,
                     **pk.kda_w,
@@ -1384,23 +1418,37 @@ class Wide:
                 )
                 self.epoch[0] += 1
                 _run_compiled(
-                    self._build_launch(pk=pk, b=b, L=L, v=v, cfg=bufs["cfg"]),
+                    self._build_launch(
+                        pk=pk,
+                        b=b,
+                        L=L,
+                        v=v,
+                        cfg=bufs["cfg"],
+                        **({} if gram is None else {"gram_cached": gram}),
+                    ),
                     *self._launch_args(pk, b, bufs, tab, 0, self.slots[pk.i]),
                     torch.cuda.current_stream(),
                 )
                 n += 1
             seen_dsa, need_dsa = set(), set()
-            for pk in self.dsa_layers.values():
-                bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt)
+            for i, gram in dsa_b.items():
+                pk = self.dsa_layers[i]
+                bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt, gram)
                 if bkey not in seen_dsa:
                     seen_dsa.add(bkey)
-                    need_dsa.add(pk.i)
+                    need_dsa.add(i)
             warm_ids = _gather_rank_sets(self.group, need_dsa)
             for idx in warm_ids:
                 pk = self.dsa_layers[idx]
+                gram = dsa_b[idx]
                 self.epoch[0] += 1
                 _run_compiled(
-                    self._build_dsa_launch(pk, b, bufs["cfg"]),
+                    self._build_dsa_launch(
+                        pk,
+                        b,
+                        bufs["cfg"],
+                        **({} if gram is None else {"gram_cached": gram}),
+                    ),
                     *self._dsa_launch_args(
                         pk,
                         b,
@@ -1694,9 +1742,7 @@ class Wide:
         ping = 0
         entry_prefix = None  # SGLang's prefix the next run's first launch reads (kept alive until it is enqueued)
         bank_synced_nvb = 0
-        # OPT_GRAM_CACHE: the leading bank snapshots whose Gram entries a seam of this step has stored, in the
-        # KDA layer launches' scratch and in the DSA post launches' (a snapshot is written once a step)
-        gc_on, gc_kda, gc_dsa = _gram_cache(), 0, 0
+        kda_b, dsa_b = self._step_builds(captures, capture_stream)
 
         def sync_bank(res):
             nonlocal bank_synced_nvb
@@ -1724,9 +1770,8 @@ class Wide:
                     bufs,
                     rows,
                     ping,
-                    min(gc_dsa, nvb) if gc_on else None,
+                    dsa_b[i],
                 )
-                gc_dsa = max(gc_dsa, nvb)
                 # When i is in self.entry, the next KDA launch (i+1, t1=True) consumes
                 # pout[ping], sh[ping], and lat_p[ping] directly via entry_prefix=None
                 # (and performs DSpark capture of layer i if i is in captures).
@@ -1784,7 +1829,7 @@ class Wide:
                 i += 1
             for n, li in enumerate(run):
                 pk = self.layers[li]
-                v = self._variant(pk, captures=captures, capture_stream=capture_stream)
+                v, gram = kda_b[li]
                 assert v["t1"] == (n > 0 or (li - 1) in self.entry)
                 assert res.num_valid_blocks == pk.nvb, (
                     li,
@@ -1794,13 +1839,6 @@ class Wide:
                 tab = self._kda_table(pk, ks, b, bufs)
                 cur = 1 - ping
                 pre = entry_prefix if n == 0 else None
-                gram = None
-                if gc_on:
-                    assert not v["write_a"] or gc_kda <= v["nvb_a"], (li, gc_kda)
-                    nc_a = min(gc_kda, v["nvb_a"])
-                    gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
-                    gram = (nc_a, min(gc_kda, v["nvb_m"]))
-                    gc_kda = max(gc_kda, v["nvb_m"])
                 _run_compiled(
                     self._build_launch(
                         pk=pk,
