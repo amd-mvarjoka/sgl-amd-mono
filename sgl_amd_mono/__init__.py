@@ -11,7 +11,7 @@ entry point in ``pyproject.toml``), which registers each spec.
 
 import contextvars
 import os
-from typing import Any
+from typing import Any, Optional
 
 __version__ = "0.1.0.dev0"
 
@@ -52,6 +52,22 @@ SPECS = {
     ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
     ("DSparkDraftModel", None): "sgl_amd_mono.kimi_k31.draft:SPEC",
 }
+
+# The other implementations of a model's monokernels (another kernel language, e.g.
+# Gluon), by name and then as in SPECS. ``--enable-amd-monokernel <name>`` runs one,
+# a bare ``--enable-amd-monokernel`` the spec in SPECS (the model's default). An
+# implementation lists its draft spec too where it has one; without it the draft
+# runs SGLang's forward. Names are lowercase letters, digits and underscores.
+IMPLEMENTATIONS: dict[str, dict[tuple[str, Optional[str]], str]] = {}
+
+
+def backend_of(implementation: Any) -> str:
+    """The backend SGLang looks a spec up under for ``--enable-amd-monokernel
+    [IMPLEMENTATION]`` (``sglang.kernels.plugin_kernels.amd.spec.backend_of``):
+    BACKEND for the bare flag, ``"<BACKEND>-<name>"`` for a named implementation.
+    An SGLang whose flag takes no value only ever looks up BACKEND."""
+    return BACKEND if implementation is True else f"{BACKEND}-{implementation}"
+
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -95,7 +111,7 @@ def resolving_config() -> Any:
     return _RESOLVING_CFG.get()
 
 
-def _selected_spec_is_kimi(server_args: Any) -> bool:
+def _selected_spec_is_kimi(server_args: Any, implementation: Any) -> bool:
     model_config = getattr(server_args, "_model_config", None)
     if model_config is None:
         return False
@@ -114,7 +130,7 @@ def _selected_spec_is_kimi(server_args: Any) -> bool:
         from sglang.srt.monokernels.binding import device_isa
 
     spec, _ = find_spec(
-        backend=BACKEND,
+        backend=backend_of(implementation),
         architectures=archs,
         isa=device_isa(),
         model_type=model_type,
@@ -212,7 +228,7 @@ def _install_monokernel_resolution_hook() -> None:
                 if (
                     cfg.enable_amd_monokernel
                     and cfg.disable_cuda_graph_padding
-                    and _selected_spec_is_kimi(server_args)
+                    and _selected_spec_is_kimi(server_args, cfg.enable_amd_monokernel)
                 ):
                     added = (getattr(server_args, "_resolved_overrides", None) or ())[
                         before:
@@ -254,12 +270,19 @@ def register_specs() -> None:
         skip.add("sgl_amd_mono.muse_spark.draft:SPEC")
     if os.environ.get("SGLANG_AMD_MONO_K31_DRAFT", "1") == "0":
         skip.add("sgl_amd_mono.kimi_k31.draft:SPEC")
-    for (architecture, model_type), path in SPECS.items():
-        if path in skip:
-            continue
-        register(
-            backend=BACKEND, architecture=architecture, path=path, model_type=model_type
-        )
+    tables = [(BACKEND, SPECS)] + [
+        (backend_of(name), specs) for name, specs in IMPLEMENTATIONS.items()
+    ]
+    for backend, specs in tables:
+        for (architecture, model_type), path in specs.items():
+            if path in skip:
+                continue
+            register(
+                backend=backend,
+                architecture=architecture,
+                path=path,
+                model_type=model_type,
+            )
     _install_monokernel_resolution_hook()
 
     # SGLANG_AMD_MONO_ROCM_LLVM=<llvm prefix, e.g. /opt/rocm/llvm>: compile this

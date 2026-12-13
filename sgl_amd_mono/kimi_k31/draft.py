@@ -79,7 +79,7 @@ DRAFT_CONFIG = dict(
 DRAFT_WIDTHS = tuple(sorted({t * b for t in (4, 5, 6, 7, 8) for b in range(1, 17)}))
 
 # Measured on 8x MI355X across 5 chained layers (M in {7, 14, 28, 56, 112}):
-# cosine >= 0.999819, rel_l2 <= 0.01900 vs unfused SGLang/AITER bf16 reference.
+# cosine >= 0.999819, rel_l2 <= 0.01900 vs PyTorch F.linear, all_reduce and RMSNorm.
 DRAFT_NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
@@ -210,7 +210,7 @@ _STOCK_CLASS_METHODS: dict[
 ] = _capture_stock_methods()
 # The SGLang draft sources this module reproduces (``_attn_pre_o_proj``,
 # ``_Draft.forward`` and the fused o_proj/post-norm/MLP launch), pinned by
-# ``source_digest``. A draft whose installed source differs runs the stock forward.
+# ``source_digest``. A mismatch refuses monokernel installation at startup.
 # Update a digest only after checking the upstream diff against the reproduction.
 REVIEWED_SOURCES: dict[tuple[str, str, str], str] = {
     ("sglang.srt.models.dflash", "DFlashAttention", "forward"): "12257cbeb8ca1262",
@@ -221,8 +221,8 @@ REVIEWED_SOURCES: dict[tuple[str, str, str], str] = {
     ): "4d9ea2aabf7c7bf1",
     ("sglang.srt.models.dflash", "DFlashMLP", "forward"): "4c922b884dab5c2e",
     ("sglang.srt.models.dflash", "DFlashDecoderLayer", "forward"): "4a88c89a4f06e579",
-    ("sglang.srt.models.dflash", "DFlashDraftModel", "forward"): "fa08862b460a7177",
-    ("sglang.srt.models.dspark", "DSparkDraftModel", "forward"): "fa08862b460a7177",
+    ("sglang.srt.models.dflash", "DFlashDraftModel", "forward"): "4ac015579a24f155",
+    ("sglang.srt.models.dspark", "DSparkDraftModel", "forward"): "4ac015579a24f155",
 }
 
 
@@ -302,6 +302,9 @@ SGLANG_READS = {
         "Plan",
         "Requirements",
         "deadline_s",
+        "forward_mode",
+        "batch_size",
+        "tokens_per_request",
         "key",
         "rows",
         "widths",
@@ -319,6 +322,7 @@ SGLANG_READS = {
         "forward(get_embedding)",
         "forward(pp_proxy_tensors)",
         "embed_tokens",
+        "_embed_cast_dtype",
         "layers",
         "norm",
         "input_layernorm",
@@ -381,7 +385,12 @@ SGLANG_READS = {
         "tp_rank",
     ),
     "srt/configs/draft_parallel.py": ("tp_group",),
-    "srt/distributed/parallel_state.py": ("cpu_group", "world_size"),
+    "srt/distributed/parallel_state.py": ("cpu_group", "world_size", "ranks"),
+    "kernels/fused_op.py": (
+        "BaseFusedOp.forward(self)",
+        "_forward_method",
+        "_resolved_oot_forward",
+    ),
     "srt/arg_groups/fields/spec.py": ("speculative_num_draft_tokens",),
     "kernels/ops/attention/table_qk_norm_rope.py": ("table_qk_norm_rope_",),
     "srt/layers/rotary_embedding/base.py": ("cos_sin_cache",),
@@ -568,13 +577,9 @@ def _has_stock_fused_op_backend(mod) -> bool:
     pinned = _STOCK_FUSED_OP_BACKENDS.get(cls)
     if not pinned:
         return False
-    if (
-        getattr(mod, "_resolved_oot_forward", None) is not None
-        or getattr(cls, "forward_oot", None) is not None
-        or "forward_oot" in getattr(mod, "__dict__", ())
-    ):
+    mod_dict = vars(mod)
+    if "_resolved_oot_forward" not in mod_dict or mod._resolved_oot_forward is not None:
         return False
-    mod_dict = getattr(mod, "__dict__", ())
     if any(
         name in mod_dict
         for name in ("forward_aiter", "forward_hip", "forward_cuda", "forward_native")
@@ -588,7 +593,7 @@ def _has_stock_fused_op_backend(mod) -> bool:
             or getattr(cur_fn, "__code__", None) is not stock_code
         ):
             return False
-    if not hasattr(mod, "_forward_method"):
+    if "_forward_method" not in mod_dict:
         return False
     fm = mod._forward_method
     if fm is None:
@@ -1326,6 +1331,20 @@ class _Draft:
         self.original = original
         self.runner = runner
         self._layers = tuple(model.layers) if layers is None else tuple(layers)
+        self._reported_keys = set()
+
+    def _report_capture(self, key):
+        if not torch.cuda.is_current_stream_capturing() or key in self._reported_keys:
+            return
+        self._reported_keys.add(key)
+        logger.info(
+            "monokernel %s on gfx950 runs %s steps of batch size %d x %d tokens "
+            "in a captured graph",
+            SPEC.name,
+            key.forward_mode,
+            key.batch_size,
+            key.tokens_per_request,
+        )
 
     def forward(self, plan, *args, **kwargs):
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -1367,6 +1386,9 @@ class _Draft:
         with torch.cuda.device(self.runner.device), torch.no_grad():
             if embed_fn is not None:
                 input_embeds = embed_fn(input_ids)
+            cast_dtype = self.model._embed_cast_dtype
+            if cast_dtype is not None and isinstance(input_embeds, torch.Tensor):
+                input_embeds = input_embeds.to(cast_dtype)
             if (
                 not isinstance(input_embeds, torch.Tensor)
                 or input_embeds.layout != torch.strided
@@ -1397,6 +1419,7 @@ class _Draft:
                     layer.self_attn, positions, hidden, forward_batch
                 )
                 hidden = self.runner.launch_layer(i, rows, attn_out, res0, stream)
+            self._report_capture(plan_key)
         return LogitsProcessorOutput(
             next_token_logits=None,
             hidden_states=hidden,

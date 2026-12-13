@@ -566,6 +566,11 @@ def test_model_disable_reasons_gpu():
         from sglang.srt.layers.layernorm import RMSNorm
 
         model.norm._forward_method = RMSNorm.forward_aiter.__get__(model.norm, RMSNorm)
+        model.norm._resolved_oot_forward = lambda value: value
+        assert not draft._has_stock_fused_op_backend(model.norm)
+        del model.norm._resolved_oot_forward
+        assert not draft._has_stock_fused_op_backend(model.norm)
+        model.norm._resolved_oot_forward = None
 
         # Replacing RMSNorm.forward_hip at class scope must be rejected
         orig_hip = RMSNorm.forward_hip
@@ -757,6 +762,7 @@ def test_build_votes_and_draft_forward_routing():
             calls.append(("begin_step",))
 
         def launch_layer(self, layer_i, rows, attn_out, res0, stream):
+            assert res0.dtype == torch.bfloat16
             calls.append(("launch_layer", layer_i, rows, tuple(attn_out.shape)))
             return torch.full(
                 (rows, dpm.H), float(layer_i + 1), dtype=torch.bfloat16, device=dev
@@ -871,7 +877,9 @@ def test_build_votes_and_draft_forward_routing():
     calls.clear()
 
     # Keyword-mixed valid call fuses cleanly under torch.no_grad()
-    good_plan = SimpleNamespace(key=SimpleNamespace(rows=7))
+    from sglang.kernels.plugin_kernels.amd.spec import ShapeKey
+
+    good_plan = SimpleNamespace(key=ShapeKey("target_verify", 1, 7))
     grad_enabled = []
 
     def _fake_attn_prefix(attn, pos, h, fb):
@@ -882,16 +890,29 @@ def test_build_votes_and_draft_forward_routing():
         patch.object(draft, "_attn_pre_o_proj", side_effect=_fake_attn_prefix),
         patch("torch.cuda.device"),
         patch("torch.cuda.current_stream", return_value=None),
+        patch(
+            "torch.cuda.is_current_stream_capturing", return_value=False
+        ) as capturing,
+        patch.object(draft.logger, "info") as report,
     ):
         with torch.enable_grad():
             out = wrapped.forward(
                 good_plan, None, pos7, forward_batch=None, input_embeds=x_ok
             )
+        assert grad_enabled == [False] * draft.NUM_LAYERS
+        assert calls[0] == ("begin_step",)
+        assert len(calls) == 1 + draft.NUM_LAYERS
+        report.assert_not_called()
+        capturing.return_value = True
+        wrapped.forward(None, None, pos7, None, input_embeds=x_ok)
+        report.assert_not_called()
+        model._embed_cast_dtype = torch.bfloat16
+        for _ in range(2):
+            wrapped.forward(good_plan, None, pos7, None, input_embeds=x_ok.float())
+        report.assert_called_once()
+        assert report.call_args.args[1:] == (draft.SPEC.name, "target_verify", 1, 7)
     assert out.next_token_logits is None
     assert torch.all(out.hidden_states == 5.0)
-    assert grad_enabled == [False] * draft.NUM_LAYERS
-    assert calls[0] == ("begin_step",)
-    assert len(calls) == 1 + draft.NUM_LAYERS
 
 
 def test_flydsl_cache_keeps_a_writable_shared_dir(tmp_path, monkeypatch):
