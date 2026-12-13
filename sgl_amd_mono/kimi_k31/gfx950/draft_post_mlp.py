@@ -423,10 +423,12 @@ def build_draft_post_mlp(
     launches: int = 5,
     eps: float = EPS,
     layout_m: int = 0,
+    fault_site: int = 0,
+    fault_after: int = 0,
 ):
     """Build ``draft_post_mlp`` for ``m`` rows; returns ``(launch, plan)``."""
     layout_m = _validate_layout_m(m, layout_m)
-    key = (m, launches, float(eps), layout_m)
+    key = (m, launches, float(eps), layout_m, fault_site, fault_after)
     if key in _BUILDS:
         return _BUILDS[key]
     keyed = key_tuple(
@@ -435,6 +437,8 @@ def build_draft_post_mlp(
             "launches": launches,
             "eps": float(eps),
             "layout_m": layout_m,
+            "fault_site": fault_site,
+            "fault_after": fault_after,
         },
         SOURCES,
     )
@@ -527,7 +531,14 @@ def build_draft_post_mlp(
         own = load_ptr64(peers, rank)
         with guard.scope(
             guard.Guard(
-                epoch, own=own, peers=peers, rank=rank, npes=TP, flags_offset=fo
+                epoch,
+                own=own,
+                peers=peers,
+                rank=rank,
+                npes=TP,
+                flags_offset=fo,
+                fault_site=fault_site or None,
+                fault_after=fault_after,
             )
         ):
             tid, bid = fx.thread_idx.x, fx.block_idx.x

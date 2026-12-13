@@ -92,7 +92,7 @@ def test_build_validates_before_cache_and_normalization():
         dpm.build_draft_post_mlp(7, layout_m=-1)
     with pytest.raises(ValueError):
         dpm.build_draft_post_mlp(True)
-    fake_key = (1, 5, float(dpm.EPS), 1)
+    fake_key = (1, 5, float(dpm.EPS), 1, 0, 0)
     saved = dpm._BUILDS.get(fake_key)
     dpm._BUILDS[fake_key] = (object(), object())
     try:
@@ -661,6 +661,14 @@ def test_model_disable_reasons_gpu():
             "requires TP 8" in r
             for r in draft._model_disable_reasons(_make_fake_model(dev), cfg, {})
         )
+
+
+def test_fault_injection_does_not_reuse_the_serving_kernel():
+    clean, _ = dpm.build_draft_post_mlp(7)
+    stalled, _ = dpm.build_draft_post_mlp(7, fault_site=1, fault_after=2)
+    later, _ = dpm.build_draft_post_mlp(7, fault_site=1, fault_after=3)
+    assert clean is not stalled and stalled is not later
+    assert dpm.build_draft_post_mlp(7)[0] is clean
 
 
 def test_draft_runner_launch_layer_ownership_and_alignment():

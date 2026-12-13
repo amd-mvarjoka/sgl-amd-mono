@@ -413,6 +413,7 @@ MODELS = {
         "recipe": ("kimi_k31_server", "ARGS"),
         "kernel_tests": [
             "test/kernels/test_kimi_k31_k1_ring.py",
+            "test/kernels/test_kimi_k31_draft.py",
             "test/kernels/test_kimi_k3_k1.py",
             "test/kernels/test_kimi_k3_kernels.py",
             "test/kernels/test_kimi_k3_wide_fp8.py",

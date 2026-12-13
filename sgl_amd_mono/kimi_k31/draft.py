@@ -1144,6 +1144,7 @@ class DraftRunner:
             with torch.cuda.device(self.device):
                 _ = torch.cuda.current_stream(device=self.device)
             self.widths = frozenset(widths)
+            self.fault_site, self.fault_after = guard.fault_injection(rank) or (0, 0)
             self.max_w = max(widths)
             self.views = [
                 {
@@ -1235,7 +1236,12 @@ class DraftRunner:
     def kernel(self, rows: int):
         if rows not in self._kernels:
             self._kernels[rows], _ = dpm.build_draft_post_mlp(
-                rows, launches=NUM_LAYERS, eps=dpm.EPS, layout_m=self.max_w
+                rows,
+                launches=NUM_LAYERS,
+                eps=dpm.EPS,
+                layout_m=self.max_w,
+                fault_site=self.fault_site,
+                fault_after=self.fault_after,
             )
         return self._kernels[rows]
 
