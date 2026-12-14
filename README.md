@@ -26,7 +26,7 @@ value.
 | DeepSeek-V4.1-Flash | MI350X, MI355X | 2; 4 | Decode, DSpark target verify and draft | [deepseek_v41](sgl_amd_mono/deepseek_v41/spec.py) |
 | GLM-5.3-Flash | MI355X | 2; 4; 8 | Decode and MTP target verify | [glm53_flash](sgl_amd_mono/glm53_flash/spec.py) |
 | GLM-5.3, GLM-5.2 (bf16 or MXFP4) | MI355X | 4; 8; 2 (MXFP4 only) | Decode, MTP target verify and NextN draft | [glm53](sgl_amd_mono/glm53/README.md) |
-| Kimi-K3.1 | MI350X, MI355X | 8 | DSpark and DFLASH target verify | [kimi_k31](sgl_amd_mono/kimi_k31/spec.py) |
+| Kimi-K3.1 | MI350X, MI355X | 8 | DSpark and DFLASH target verify, DSpark draft | [kimi_k31](sgl_amd_mono/kimi_k31/README.md) |
 | MiniMax-M3.1-Flash | MI350X | 4 | Decode and DSpark target verify (o_proj and the FFN of the sparse layers) | [minimax_m31](sgl_amd_mono/minimax_m31/spec.py) |
 | Qwen3.5-397B-A17B-FP8 | MI355X | 4; 8 (MTP verify: 4) | Decode and MTP target verify | [qwen35_a17b](sgl_amd_mono/qwen35_a17b/README.md) |
 | Qwen3.8-2.4T-A95B (MXFP4) | MI355X | 8 | Decode and NEXTN target verify | [qwen38_a95b_mxfp4](sgl_amd_mono/qwen38_a95b_mxfp4/README.md) |

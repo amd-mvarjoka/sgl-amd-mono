@@ -337,13 +337,9 @@ def test_model_disable_reasons_gpu():
         o_proj.tp_group = _TP_GROUP
         assert draft._model_disable_reasons(model, cfg, {}) == []
 
-        # A drifted SGLang source disables the fused draft at attach time
         key = ("sglang.srt.models.dflash", "DFlashMLP", "forward")
         with patch.dict(draft.REVIEWED_SOURCES, {key: "0" * 16}):
-            assert any(
-                "DFlashMLP.forward source" in r
-                for r in draft._model_disable_reasons(model, cfg, {})
-            )
+            assert draft._model_disable_reasons(model, cfg, {}) == []
 
         # Subclass overriding forward at class scope or instance override is rejected
         model.forward = lambda *a, **kw: None
@@ -758,6 +754,33 @@ def test_draft_runner_launch_layer_ownership_and_alignment():
     assert torch.all(out_b == 9.0)
 
 
+@pytest.mark.parametrize("drift_rank", [0, 7])
+def test_source_drift_keeps_stock_draft_on_all_ranks(monkeypatch, caplog, drift_rank):
+    """A changed draft forward on any TP rank must not stop serving or start a fused launch."""
+    key = ("sglang.srt.models.dflash", "DFlashMLP", "forward")
+    parallel = SimpleNamespace(
+        tp_size=draft.TP, tp_rank=0, tp_group=SimpleNamespace(cpu_group=object())
+    )
+    model = SimpleNamespace(forward=lambda *args, **kwargs: (args, kwargs))
+    if drift_rank == 0:
+        monkeypatch.setitem(draft.REVIEWED_SOURCES, key, "0" * 16)
+
+    def gather(votes, local, group):
+        votes[:] = [local] * draft.TP
+        if drift_rank != 0:
+            votes[drift_rank] = ((7,), ["DFlashMLP.forward: source unavailable"])
+
+    monkeypatch.setattr("sglang.srt.runtime_context.get_parallel", lambda: parallel)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    built = draft.SPEC.build(model, None, SimpleNamespace(widths=(7,)))
+    result = built.forward(object(), 42, input_embeds=None)
+    assert result == ((42,), {"input_embeds": None})
+    assert f"rank {drift_rank}" in caplog.text
+    assert "DFlashMLP.forward" in caplog.text
+    assert "SGLANG_AMD_MONO_K31_DRAFT=0" in caplog.text
+    assert "2bff9ed863" in caplog.text
+
+
 def test_build_votes_and_draft_forward_routing():
     calls = []
     dev = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
@@ -785,7 +808,7 @@ def test_build_votes_and_draft_forward_routing():
     for layer in model.layers:
         layer.input_layernorm = _ConformingNorm(dpm.EPS)
     fake_parallel = SimpleNamespace(
-        tp_size=8, tp_group=SimpleNamespace(cpu_group=object())
+        tp_size=8, tp_rank=0, tp_group=SimpleNamespace(cpu_group=object())
     )
 
     # SPEC advertises draft-specific numerics bounds (not target MoE/KDA bounds)
@@ -797,17 +820,21 @@ def test_build_votes_and_draft_forward_routing():
     # _build with empty widths enters the TP8 collective vote and fails loudly
     vote_called = []
 
-    def gather_empty(out, obj, group=None):
+    def gather_unanimous(out, obj, group=None):
         vote_called.append(obj)
-        out[:] = [()] * 8
+        out[:] = [obj] * 8
 
     with (
         patch("sglang.srt.runtime_context.get_parallel", return_value=fake_parallel),
-        patch("torch.distributed.all_gather_object", side_effect=gather_empty),
+        patch("torch.distributed.all_gather_object", side_effect=gather_unanimous),
+        patch.object(draft, "DraftRunner", return_value=FakeRunner()),
     ):
         with pytest.raises(RuntimeError, match="empty widths"):
             draft._build(model, None, SimpleNamespace(widths=(), deadline_s=5.0))
         assert len(vote_called) == 1
+        wrapped = draft._build(
+            model, None, SimpleNamespace(widths=(7, 14), deadline_s=5.0)
+        )
     calls.clear()
 
     # Disagreements on widths raise RuntimeError
@@ -818,7 +845,7 @@ def test_build_votes_and_draft_forward_routing():
         with patch(
             "torch.distributed.all_gather_object",
             side_effect=lambda out, obj, group=None, m=mixed: out.__setitem__(
-                slice(None), m
+                slice(None), [(widths, []) for widths in m]
             ),
         ):
             with pytest.raises(RuntimeError, match="disagree on build plan"):
@@ -838,7 +865,6 @@ def test_build_votes_and_draft_forward_routing():
         with pytest.raises(RuntimeError, match="rank 7: oom"):
             draft._collective_check(True, "", 8, object(), "buffer-init")
 
-    wrapped = draft._Draft(model, narrow_orig, FakeRunner())
     x_ok = torch.zeros((7, dpm.H), dtype=torch.bfloat16, device=dev)
     pos7 = torch.arange(7, dtype=torch.int64, device=dev)
 

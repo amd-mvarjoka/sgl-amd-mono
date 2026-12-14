@@ -6,7 +6,7 @@ routed step, pinned in ``draft.REVIEWED_SOURCES``.
 ``o_proj``, ``draft._Draft.forward`` reproduces ``DFlashDraftModel.forward`` and
 ``DFlashDecoderLayer.forward`` around ``draft_post_mlp``, and ``draft_post_mlp``
 fuses ``apply_attention_output``, ``o_proj`` and ``DFlashMLP.forward``. At attach
-time a mismatch refuses monokernel installation and stops startup.
+time a mismatch keeps the stock draft forward on all ranks.
 """
 
 import sys

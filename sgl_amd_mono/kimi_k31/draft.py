@@ -210,7 +210,7 @@ _STOCK_CLASS_METHODS: dict[
 ] = _capture_stock_methods()
 # The SGLang draft sources this module reproduces (``_attn_pre_o_proj``,
 # ``_Draft.forward`` and the fused o_proj/post-norm/MLP launch), pinned by
-# ``source_digest``. A mismatch refuses monokernel installation at startup.
+# ``source_digest``. A mismatch keeps the stock draft on every TP rank.
 # Update a digest only after checking the upstream diff against the reproduction.
 REVIEWED_SOURCES: dict[tuple[str, str, str], str] = {
     ("sglang.srt.models.dflash", "DFlashAttention", "forward"): "12257cbeb8ca1262",
@@ -796,7 +796,7 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     from sglang.srt.models.dspark import DSparkDraftModel
     from sglang.srt.runtime_context import get_parallel
 
-    reasons: list[str] = _source_drift_reasons()
+    reasons: list[str] = []
     if (
         not _is_stock_sglang_method(DSparkDraftModel, "forward")
         or getattr(type(model), "forward", None) is not DSparkDraftModel.forward
@@ -1432,8 +1432,16 @@ class _Draft:
         )
 
 
-def _agree_build_plan(parallel, widths: tuple[int, ...]) -> tuple[int, ...]:
-    """Collectively agree on identical nonempty widths across all TP ranks."""
+class _StockDraft:
+    def __init__(self, original):
+        self.original = original
+
+    def forward(self, plan, *args, **kwargs):
+        return self.original(*args, **kwargs)
+
+
+def _agree_build_plan(parallel, widths: tuple[int, ...]) -> tuple[int, ...] | None:
+    """Agree on nonempty widths, or return None for stock drafting on source drift."""
     local_widths = tuple(sorted(set(widths)))
     raw_tp = getattr(parallel, "tp_size", None)
     cpu_group = getattr(getattr(parallel, "tp_group", None), "cpu_group", None)
@@ -1443,25 +1451,40 @@ def _agree_build_plan(parallel, widths: tuple[int, ...]) -> tuple[int, ...]:
         raise RuntimeError(
             f"kimi_k31 draft requires tp_group.cpu_group for TP={TP} collective setup"
         )
-    votes: list[tuple[int, ...] | None] = [None] * TP
-    dist.all_gather_object(votes, local_widths, group=cpu_group)
-    if any(v is None for v in votes):
+    votes: list[tuple[tuple[int, ...], list[str]] | None] = [None] * TP
+    local_vote = (local_widths, _source_drift_reasons())
+    dist.all_gather_object(votes, local_vote, group=cpu_group)
+    if any(vote is None for vote in votes):
         raise RuntimeError(f"kimi_k31 draft received incomplete build votes: {votes}")
-    if len(set(votes)) != 1:
+    if any(rank_widths != local_widths for rank_widths, _ in votes):
         raise RuntimeError(f"kimi_k31 draft ranks disagree on build plan: {votes}")
-    agreed_widths = votes[0]
-    if not agreed_widths:
+    if not local_widths:
         raise RuntimeError("kimi_k31 draft build received empty widths")
-    return agreed_widths
+    for rank, (_, reasons) in enumerate(votes):
+        if not reasons:
+            continue
+        if parallel.tp_rank == 0:
+            logger.warning(
+                "Kimi-K3.1 DSpark: using the stock draft forward on all ranks "
+                "(rank %d: %s). The fused draft requires SGLang 2bff9ed863 or "
+                "later with matching sources. Set SGLANG_AMD_MONO_K31_DRAFT=0 "
+                "to disable only the draft monokernel.",
+                rank,
+                "; ".join(reasons),
+            )
+        return None
+    return local_widths
 
 
-def _build(model, hf_config, ctx) -> _Draft:
+def _build(model, hf_config, ctx) -> _Draft | _StockDraft:
     # Preserve the currently bound forward callable (including any instance wrapper).
     original = model.forward
     from sglang.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
     agreed_widths = _agree_build_plan(parallel, tuple(ctx.widths))
+    if agreed_widths is None:
+        return _StockDraft(original)
     layers_tuple = tuple(model.layers)
     runner = DraftRunner(
         layers_tuple,
