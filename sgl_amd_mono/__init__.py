@@ -49,8 +49,16 @@ SPECS = {
     # the checkpoint's own (qwen4_exp/spec.py)
     ("Qwen4ExpForConditionalGeneration", None): "sgl_amd_mono.qwen4_exp.spec:SPEC",
     ("MuseSparkForConditionalGeneration", None): "sgl_amd_mono.muse_spark.spec:SPEC",
-    ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
+    # the Muse Spark and Kimi-K3.1 DFLASH drafts share the architecture and model
+    # type: the spec selects the checkpoint's own (dflash2_draft.py)
+    ("DFlash2DraftModel", None): "sgl_amd_mono.dflash2_draft:SPEC",
     ("DSparkDraftModel", None): "sgl_amd_mono.kimi_k31.draft:SPEC",
+}
+
+# The DFlash2 draft family's members, by the switch that drops each (register_specs)
+_DFLASH2_DRAFTS = {
+    "SGLANG_AMD_MONO_MUSE_DRAFT": "sgl_amd_mono.muse_spark.draft:SPEC",
+    "SGLANG_AMD_MONO_K31_DRAFT": "sgl_amd_mono.kimi_k31.dflash_draft:SPEC",
 }
 
 # The other implementations of a model's monokernels (another kernel language, e.g.
@@ -263,13 +271,22 @@ def register_specs() -> None:
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         from sglang.srt.monokernels.spec import register
 
-    # SGLANG_AMD_MONO_MUSE_DRAFT=0: the Muse Spark DFlash2 draft is not registered, so SGLang runs the draft's own
-    # forward (a stack whose draft configuration the draft kernels do not read) while the target runs the kernels
+    # SGLANG_AMD_MONO_MUSE_DRAFT=0 / SGLANG_AMD_MONO_K31_DRAFT=0: that model's draft
+    # spec is not registered, so SGLang runs the draft's own forward (a stack whose
+    # draft configuration the draft kernels do not read) while the target runs the
+    # kernels. Of the DFlash2 drafts, the one left is registered without the family.
     skip = set()
-    if os.environ.get("SGLANG_AMD_MONO_MUSE_DRAFT", "1") == "0":
-        skip.add("sgl_amd_mono.muse_spark.draft:SPEC")
     if os.environ.get("SGLANG_AMD_MONO_K31_DRAFT", "1") == "0":
         skip.add("sgl_amd_mono.kimi_k31.draft:SPEC")
+    kept = [
+        path
+        for switch, path in _DFLASH2_DRAFTS.items()
+        if os.environ.get(switch, "1") != "0"
+    ]
+    family = "sgl_amd_mono.dflash2_draft:SPEC"
+    substitute = {family: kept[0]} if len(kept) == 1 else {}
+    if not kept:
+        skip.add(family)
     tables = [(BACKEND, SPECS)] + [
         (backend_of(name), specs) for name, specs in IMPLEMENTATIONS.items()
     ]
@@ -277,6 +294,7 @@ def register_specs() -> None:
         for (architecture, model_type), path in specs.items():
             if path in skip:
                 continue
+            path = substitute.get(path, path)
             register(
                 backend=backend,
                 architecture=architecture,

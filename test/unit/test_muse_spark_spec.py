@@ -82,13 +82,16 @@ def test_the_plugin_registers_the_architecture():
         isa="gfx950",
     )
     assert found is muse.SPEC, why
-    # the DFlash2 draft's spec, by its architecture
+    # the DFlash2 drafts' family spec, by its architecture, selects this draft's
+    from sgl_amd_mono import dflash2_draft
     from sgl_amd_mono.muse_spark import draft
 
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=["DFlash2DraftModel"], isa="gfx950"
     )
-    assert found is draft.SPEC, why
+    assert found is dflash2_draft.SPEC, why
+    hf = SimpleNamespace(**draft.SPEC.requires.hf_config)
+    assert dflash2_draft.member(hf) is draft and not dflash2_draft._mismatch(found, hf)
     assert draft.SPEC.tokens_per_request is not None and draft.SPEC.widths(
         "gfx950"
     ) == muse.SPEC.widths("gfx950")
