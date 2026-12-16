@@ -1393,6 +1393,8 @@ class Wide:
                 key = (
                     tuple(sorted(v.items())),
                     gram,
+                    pk.eps,
+                    pk.onorm_eps,
                     pk.ip_fmt,
                     pk.ip_split,
                     pk.o_fmt,
